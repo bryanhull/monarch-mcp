@@ -9,12 +9,15 @@ keyring once the user authenticates.
 
 import asyncio
 from dataclasses import dataclass
+import hmac
 import json
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
+from urllib.parse import urlparse
 import webbrowser
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
@@ -126,7 +129,10 @@ async function doLogin(){
   btn.disabled=true;btn.innerHTML='<span class="sp"></span>Signing in\u2026';
   hideErr('lerr');
   try{
-    const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},
+    const r=await fetch('/login',{method:'POST',headers:{
+      'Content-Type':'application/json',
+      'X-Auth-State':'__STATE_TOKEN__'
+    },
       body:JSON.stringify({email:email,password:pw})});
     const d=await r.json();
     if(d.success){show('done')}
@@ -143,7 +149,10 @@ async function doMFA(){
   btn.disabled=true;btn.innerHTML='<span class="sp"></span>Verifying\u2026';
   hideErr('merr');
   try{
-    const r=await fetch('/mfa',{method:'POST',headers:{'Content-Type':'application/json'},
+    const r=await fetch('/mfa',{method:'POST',headers:{
+      'Content-Type':'application/json',
+      'X-Auth-State':'__STATE_TOKEN__'
+    },
       body:JSON.stringify({code:code})});
     const d=await r.json();
     if(d.success){show('done')}
@@ -188,6 +197,7 @@ class _AuthState:
     """Mutable state shared between handler and server loop."""
     email: str = ""
     password: str = ""
+    state_token: str = ""
     awaiting_mfa: bool = False
     completed: bool = False
 
@@ -197,13 +207,16 @@ class _AuthHandler(BaseHTTPRequestHandler):
 
     # Attached by the factory before the server starts
     auth_state: _AuthState
+    expected_origin: str
+    allowed_hosts: tuple[str, ...]
 
     # ── GET ──
 
     def do_GET(self):  # pylint: disable=invalid-name
         """Serve the login page for GET /."""
         if self.path == "/":
-            self._send_html(_LOGIN_PAGE)
+            page = _LOGIN_PAGE.replace("__STATE_TOKEN__", self.auth_state.state_token)
+            self._send_html(page)
         else:
             self.send_error(404)
 
@@ -211,6 +224,13 @@ class _AuthHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # pylint: disable=invalid-name
         """Handle POST requests for /login and /mfa."""
+        if self.path not in ("/login", "/mfa"):
+            self.send_error(404)
+            return
+
+        if not self._validate_request_origin():
+            return
+
         try:
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length).decode()
@@ -219,12 +239,13 @@ class _AuthHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Invalid request body"})
             return
 
+        if not self._validate_state_token(data):
+            return
+
         if self.path == "/login":
             self._handle_login(data)
-        elif self.path == "/mfa":
-            self._handle_mfa(data)
         else:
-            self.send_error(404)
+            self._handle_mfa(data)
 
     # ── Auth logic ──
 
@@ -266,7 +287,7 @@ class _AuthHandler(BaseHTTPRequestHandler):
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Unexpected error during login: %s", exc)
-            self._send_json({"error": f"Login failed: {exc}"})
+            self._send_json({"error": "Login failed due to an unexpected error."})
 
     def _handle_mfa(self, data: dict):
         """Verify the MFA code and complete authentication."""
@@ -308,14 +329,63 @@ class _AuthHandler(BaseHTTPRequestHandler):
 
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error("Unexpected error during MFA: %s", exc)
-            self._send_json({"error": f"MFA verification failed: {exc}"})
+            self._send_json({"error": "MFA verification failed due to an unexpected error."})
+
+    # ── Request guards ──
+
+    def _validate_request_origin(self) -> bool:
+        """Allow only loopback host/origin requests scoped to this auth server."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in self.allowed_hosts:
+            logger.warning("Rejected auth request with unexpected Host header: %s", host)
+            self._send_json({"error": "Unauthorized request."}, status=403)
+            return False
+
+        origin = self.headers.get("Origin")
+        if origin:
+            if origin.rstrip("/") != self.expected_origin:
+                logger.warning("Rejected auth request with unexpected Origin header: %s", origin)
+                self._send_json({"error": "Unauthorized request."}, status=403)
+                return False
+            return True
+
+        referer = self.headers.get("Referer")
+        if not referer:
+            logger.warning("Rejected auth request missing Origin/Referer")
+            self._send_json({"error": "Unauthorized request."}, status=403)
+            return False
+
+        parsed = urlparse(referer)
+        referer_origin = f"{parsed.scheme}://{parsed.netloc}"
+        if referer_origin != self.expected_origin:
+            logger.warning("Rejected auth request with unexpected Referer: %s", referer)
+            self._send_json({"error": "Unauthorized request."}, status=403)
+            return False
+        return True
+
+    def _validate_state_token(self, data: dict) -> bool:
+        """Require per-session state token on all auth POST requests."""
+        expected_token = self.auth_state.state_token or ""
+        presented_token = (
+            (self.headers.get("X-Auth-State") or "").strip()
+            or (data.get("state_token", "") if isinstance(data, dict) else "")
+        )
+        if not expected_token or not presented_token:
+            logger.warning("Rejected auth request with missing state token")
+            self._send_json({"error": "Unauthorized request."}, status=403)
+            return False
+        if not hmac.compare_digest(presented_token, expected_token):
+            logger.warning("Rejected auth request with invalid state token")
+            self._send_json({"error": "Unauthorized request."}, status=403)
+            return False
+        return True
 
     # ── Response helpers ──
 
-    def _send_json(self, obj: dict):
-        """Send a JSON response with 200 status."""
+    def _send_json(self, obj: dict, status: int = 200):
+        """Send a JSON response."""
         payload = json.dumps(obj).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -395,13 +465,18 @@ def trigger_auth_flow() -> None:
 
     # Spin up the auth server (outside the lock — no need to hold it)
     port = _find_free_port()
-    state = _AuthState()
+    state = _AuthState(state_token=secrets.token_urlsafe(32))
+    expected_origin = f"http://127.0.0.1:{port}"
 
     # Create a handler class that carries our state
     handler_class = type(
         "_BoundAuthHandler",
         (_AuthHandler,),
-        {"auth_state": state},
+        {
+            "auth_state": state,
+            "expected_origin": expected_origin,
+            "allowed_hosts": (f"127.0.0.1:{port}", f"localhost:{port}"),
+        },
     )
 
     server = HTTPServer(("127.0.0.1", port), handler_class)

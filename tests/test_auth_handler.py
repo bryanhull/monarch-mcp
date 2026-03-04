@@ -27,8 +27,10 @@ from monarch_mcp.auth_server import (
 def _make_handler(path="/", method="GET", body=None):
     """Create an _AuthHandler wired for unit testing without sockets."""
     handler = object.__new__(_AuthHandler)
-    handler.auth_state = _AuthState()
+    handler.auth_state = _AuthState(state_token="test-state-token")
     handler.path = path
+    handler.expected_origin = "http://127.0.0.1:8765"
+    handler.allowed_hosts = ("127.0.0.1:8765", "localhost:8765")
 
     # Wire up the response plumbing
     handler.wfile = io.BytesIO()
@@ -41,10 +43,20 @@ def _make_handler(path="/", method="GET", body=None):
     if body is not None:
         raw = json.dumps(body).encode() if isinstance(body, dict) else body
         handler.rfile = io.BytesIO(raw)
-        handler.headers = {"Content-Length": str(len(raw))}
+        handler.headers = {
+            "Content-Length": str(len(raw)),
+            "Host": "127.0.0.1:8765",
+            "Origin": "http://127.0.0.1:8765",
+            "X-Auth-State": "test-state-token",
+        }
     else:
         handler.rfile = io.BytesIO(b"")
-        handler.headers = {"Content-Length": "0"}
+        handler.headers = {
+            "Content-Length": "0",
+            "Host": "127.0.0.1:8765",
+            "Origin": "http://127.0.0.1:8765",
+            "X-Auth-State": "test-state-token",
+        }
 
     return handler
 
@@ -218,7 +230,10 @@ def test_do_get_root():
     handler.do_GET()
 
     handler._send_html.assert_called_once()
-    assert "Monarch" in handler._send_html.call_args[0][0]
+    rendered = handler._send_html.call_args[0][0]
+    assert "Monarch" in rendered
+    assert "__STATE_TOKEN__" not in rendered
+    assert "test-state-token" in rendered
 
 
 def test_do_get_404():
@@ -264,13 +279,60 @@ def test_do_post_unknown_route():
 def test_do_post_invalid_json():
     handler = _make_handler(path="/login")
     handler.rfile = io.BytesIO(b"not-json{{{")
-    handler.headers = {"Content-Length": "11"}
+    handler.headers = {
+        "Content-Length": "11",
+        "Host": "127.0.0.1:8765",
+        "Origin": "http://127.0.0.1:8765",
+        "X-Auth-State": "test-state-token",
+    }
     handler._send_json = Mock()
 
     handler.do_POST()
 
     resp = handler._send_json.call_args[0][0]
     assert "Invalid request body" in resp["error"]
+
+
+def test_do_post_rejects_unexpected_host():
+    handler = _make_handler(path="/login", body={"email": "a@b.com", "password": "pass"})
+    handler.headers["Host"] = "evil.example"
+    handler._send_json = Mock()
+
+    handler.do_POST()
+
+    handler._send_json.assert_called_once()
+    payload = handler._send_json.call_args[0][0]
+    status = handler._send_json.call_args[1]["status"]
+    assert status == 403
+    assert payload["error"] == "Unauthorized request."
+
+
+def test_do_post_rejects_unexpected_origin():
+    handler = _make_handler(path="/login", body={"email": "a@b.com", "password": "pass"})
+    handler.headers["Origin"] = "https://evil.example"
+    handler._send_json = Mock()
+
+    handler.do_POST()
+
+    handler._send_json.assert_called_once()
+    payload = handler._send_json.call_args[0][0]
+    status = handler._send_json.call_args[1]["status"]
+    assert status == 403
+    assert payload["error"] == "Unauthorized request."
+
+
+def test_do_post_rejects_missing_state_token():
+    handler = _make_handler(path="/login", body={"email": "a@b.com", "password": "pass"})
+    handler.headers["X-Auth-State"] = ""
+    handler._send_json = Mock()
+
+    handler.do_POST()
+
+    handler._send_json.assert_called_once()
+    payload = handler._send_json.call_args[0][0]
+    status = handler._send_json.call_args[1]["status"]
+    assert status == 403
+    assert payload["error"] == "Unauthorized request."
 
 
 # ===================================================================

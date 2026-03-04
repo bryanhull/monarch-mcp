@@ -217,7 +217,7 @@ def test_login_handler_unexpected_error():
 
     response = handler._send_json.call_args[0][0]
     assert "error" in response
-    assert "network down" in response["error"]
+    assert response["error"] == "Login failed due to an unexpected error."
 
 
 # --- _handle_mfa ---
@@ -276,4 +276,4 @@ def test_mfa_handler_unexpected_error():
 
     response = handler._send_json.call_args[0][0]
     assert "error" in response
-    assert "timeout" in response["error"]
+    assert response["error"] == "MFA verification failed due to an unexpected error."
