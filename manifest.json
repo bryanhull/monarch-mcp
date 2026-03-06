@@ -38,6 +38,9 @@
   "tools": [
     { "name": "setup_authentication", "description": "Get instructions for setting up secure authentication" },
     { "name": "authenticate_with_google", "description": "Open browser for Google OAuth login and save token" },
+    { "name": "start_auth_via_url", "description": "Start auth flow and return a browser URL for remote login/MFA" },
+    { "name": "get_auth_state", "description": "Show current auth status, token source, and auth flow state" },
+    { "name": "clear_authentication", "description": "Clear stored authentication token" },
     { "name": "check_auth_status", "description": "Check if already authenticated with Monarch Money" },
     { "name": "debug_session_loading", "description": "Debug keyring session loading issues" },
     { "name": "get_accounts", "description": "Get all financial accounts" },

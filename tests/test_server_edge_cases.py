@@ -10,6 +10,7 @@ import json
 from unittest.mock import patch, AsyncMock
 
 import pytest
+from monarchmoney import RequireMFAException
 
 from monarch_mcp.server import (
     get_monarch_client,
@@ -62,21 +63,42 @@ def test_get_client_env_login_failure(monkeypatch):
             run_async(get_monarch_client())
 
 
+def test_get_client_env_requires_mfa(monkeypatch):
+    """When env login requires MFA, server returns URL-auth guidance."""
+    monkeypatch.setenv("MONARCH_EMAIL", "user@test.com")
+    monkeypatch.setenv("MONARCH_PASSWORD", "secret123")
+
+    mock_client = AsyncMock()
+    mock_client.login.side_effect = RequireMFAException()
+
+    with (
+        patch("monarch_mcp.server.secure_session") as mock_ss,
+        patch("monarch_mcp.server.MonarchMoney", return_value=mock_client),
+        patch(
+            "monarch_mcp.server.trigger_auth_flow",
+            return_value="https://auth.example.com",
+        ) as mock_auth,
+        pytest.raises(RuntimeError, match="Multi-Factor Auth required"),
+    ):
+        mock_ss.get_authenticated_client.return_value = None
+        run_async(get_monarch_client())
+
+    mock_auth.assert_called_once_with(open_browser=False, ignore_env_credentials=True)
+
+
 def test_get_client_no_credentials(mock_monarch_client, monkeypatch):
     """When no keyring token and no env vars, trigger_auth_flow + RuntimeError."""
-    with patch("monarch_mcp.secure_session.keyring") as mock_kr:
-        mock_kr.get_password.return_value = None
+    monkeypatch.delenv("MONARCH_EMAIL", raising=False)
+    monkeypatch.delenv("MONARCH_PASSWORD", raising=False)
 
-        monkeypatch.delenv("MONARCH_EMAIL", raising=False)
-        monkeypatch.delenv("MONARCH_PASSWORD", raising=False)
+    with (
+        patch("monarch_mcp.server.secure_session.get_authenticated_client", return_value=None),
+        patch("monarch_mcp.server.trigger_auth_flow") as mock_auth,
+        pytest.raises(RuntimeError, match="Authentication needed"),
+    ):
+        run_async(get_monarch_client())
 
-        with (
-            patch("monarch_mcp.server.trigger_auth_flow") as mock_auth,
-            pytest.raises(RuntimeError, match="Authentication needed"),
-        ):
-            run_async(get_monarch_client())
-
-        mock_auth.assert_called_once()
+    mock_auth.assert_called_once()
 
 
 # ===================================================================
@@ -85,8 +107,7 @@ def test_get_client_no_credentials(mock_monarch_client, monkeypatch):
 
 
 async def test_check_auth_no_token(mcp_client):
-    with patch("monarch_mcp.secure_session.keyring") as mock_kr:
-        mock_kr.get_password.return_value = None
+    with patch("monarch_mcp.server.secure_session.load_token", return_value=None):
         result = (await mcp_client.call_tool("check_auth_status")).content[0].text
 
     assert "No authentication token" in result
@@ -113,8 +134,7 @@ async def test_check_auth_exception(mcp_client):
 
 
 async def test_debug_session_no_token(mcp_client):
-    with patch("monarch_mcp.secure_session.keyring") as mock_kr:
-        mock_kr.get_password.return_value = None
+    with patch("monarch_mcp.server.secure_session.load_token", return_value=None):
         result = (await mcp_client.call_tool("debug_session_loading")).content[0].text
 
     assert "No token found" in result

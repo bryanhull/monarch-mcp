@@ -126,6 +126,11 @@ Authentication options:
    Start (or restart) Claude Desktop and the server will open a login page if no token exists.
 2. **Google OAuth login**  
    Use MCP tool `authenticate_with_google`, or run `python google_login.py`.
+3. **Remote URL auth (for headless/Zo servers)**  
+   Use MCP tool `start_auth_via_url`, then open the returned URL in your browser.
+
+Recommended for headless systems:
+- Set `MONARCH_TOKEN_ENCRYPTION_SECRET` so encrypted fallback token storage works when OS keyring is unavailable.
 
 Key details:
 
@@ -166,6 +171,9 @@ Create a tag called "Business Expenses" in red
 | **Auth** | | |
 | `setup_authentication` | Get setup instructions | read |
 | `authenticate_with_google` | Open browser for Google OAuth login and save token | read |
+| `start_auth_via_url` | Start auth flow and return a browser URL for remote login/MFA | read |
+| `get_auth_state` | Show current auth status, token source, and auth flow state | read |
+| `clear_authentication` | Clear stored authentication token | read |
 | `check_auth_status` | Check authentication status | read |
 | `debug_session_loading` | Debug keyring issues | read |
 | **Accounts** | | |

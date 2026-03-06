@@ -23,13 +23,16 @@ def test_run_async_auth_401_triggers_recovery():
 
     with (
         patch("monarch_mcp.server.secure_session") as mock_session,
-        patch("monarch_mcp.server.trigger_auth_flow") as mock_auth,
+        patch(
+            "monarch_mcp.server.trigger_auth_flow",
+            return_value="https://auth.example.com",
+        ) as mock_auth,
     ):
-        with pytest.raises(RuntimeError, match="session has expired"):
+        with pytest.raises(RuntimeError, match="https://auth.example.com"):
             run_async(_failing())
 
         mock_session.delete_token.assert_called_once()
-        mock_auth.assert_called_once()
+        mock_auth.assert_called_once_with(open_browser=False, ignore_env_credentials=True)
 
 
 def test_run_async_login_failed_triggers_recovery():
@@ -39,13 +42,16 @@ def test_run_async_login_failed_triggers_recovery():
 
     with (
         patch("monarch_mcp.server.secure_session") as mock_session,
-        patch("monarch_mcp.server.trigger_auth_flow") as mock_auth,
+        patch(
+            "monarch_mcp.server.trigger_auth_flow",
+            return_value="https://auth.example.com",
+        ) as mock_auth,
     ):
-        with pytest.raises(RuntimeError, match="session has expired"):
+        with pytest.raises(RuntimeError, match="https://auth.example.com"):
             run_async(_failing())
 
         mock_session.delete_token.assert_called_once()
-        mock_auth.assert_called_once()
+        mock_auth.assert_called_once_with(open_browser=False, ignore_env_credentials=True)
 
 
 def test_run_async_non_auth_500_propagates():

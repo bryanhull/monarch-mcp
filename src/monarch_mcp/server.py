@@ -16,10 +16,10 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from gql import gql
 from gql.transport.exceptions import TransportServerError, TransportQueryError, TransportError
-from monarchmoney import MonarchMoney, LoginFailedException
+from monarchmoney import MonarchMoney, LoginFailedException, RequireMFAException
 
 from monarch_mcp.secure_session import secure_session, is_auth_error
-from monarch_mcp.auth_server import trigger_auth_flow, _run_sync
+from monarch_mcp.auth_server import trigger_auth_flow, _run_sync, get_auth_flow_status
 from monarch_mcp.google_oauth import authenticate_with_google_oauth
 
 # Configure logging
@@ -70,10 +70,15 @@ def run_async(coro):
             if is_auth_error(exc):
                 logger.warning("Token appears expired — clearing and triggering re-auth")
                 secure_session.delete_token()
-                trigger_auth_flow()
+                auth_url = trigger_auth_flow(open_browser=False, ignore_env_credentials=True)
+                if auth_url:
+                    raise RuntimeError(
+                        "Your session has expired. Re-authenticate at "
+                        f"{auth_url} and then retry your request."
+                    ) from exc
                 raise RuntimeError(
-                    "Your session has expired. A login page has been opened in "
-                    "your browser — please sign in and try again."
+                    "Your session has expired. Start authentication with "
+                    "start_auth_via_url, then retry your request."
                 ) from exc
             raise
 
@@ -146,6 +151,18 @@ async def get_monarch_client() -> MonarchMoney:
             secure_session.save_authenticated_session(client)
 
             return client
+        except RequireMFAException as exc:
+            logger.warning("MFA required for environment credential login")
+            auth_url = trigger_auth_flow(open_browser=False, ignore_env_credentials=True)
+            if auth_url:
+                raise RuntimeError(
+                    "Multi-Factor Auth required. Complete login at "
+                    f"{auth_url} and then retry your request."
+                ) from exc
+            raise RuntimeError(
+                "Multi-Factor Auth required. Run setup_authentication and complete "
+                "browser login, then retry your request."
+            ) from exc
         except Exception as e:
             logger.error("Failed to login to Monarch Money: %s", e)
             raise
@@ -210,6 +227,58 @@ def authenticate_with_google() -> str:
             },
             indent=2,
         )
+
+
+@mcp.tool()
+def start_auth_via_url() -> str:
+    """Start browser auth flow and return a URL you can open remotely."""
+    try:
+        auth_url = trigger_auth_flow(open_browser=False, ignore_env_credentials=True)
+        if auth_url:
+            return (
+                "Authentication flow started.\n"
+                f"Open this URL in your browser: {auth_url}\n"
+                "After completing sign-in/MFA, run check_auth_status or get_accounts again."
+            )
+        return (
+            "Authentication flow did not start (already authenticated or another auth "
+            "session is running). Run check_auth_status to verify state."
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Failed to start URL auth flow: %s", exc)
+        return f"Failed to start URL auth flow: {exc}"
+
+
+@mcp.tool()
+def get_auth_state() -> str:
+    """Return current authentication and auth-flow runtime status."""
+    try:
+        token = secure_session.load_token()
+        auth_status = get_auth_flow_status()
+        payload = {
+            "authenticated": bool(token),
+            "token_source": secure_session.token_source(),
+            "auth_flow": auth_status,
+            "encrypted_fallback_store": secure_session.encrypted_file_store_status(),
+            "has_env_credentials": bool(
+                os.getenv("MONARCH_EMAIL") and os.getenv("MONARCH_PASSWORD")
+            ),
+        }
+        return json.dumps(payload, indent=2)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Failed to read auth state: %s", exc)
+        return json.dumps({"error": str(exc)}, indent=2)
+
+
+@mcp.tool()
+def clear_authentication() -> str:
+    """Clear stored authentication token from keyring and fallback stores."""
+    try:
+        secure_session.delete_token()
+        return "Authentication token cleared."
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Failed to clear authentication: %s", exc)
+        return f"Failed to clear authentication: {exc}"
 
 
 @mcp.tool()

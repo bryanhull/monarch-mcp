@@ -38,8 +38,8 @@ def test_save_token_success(session):
 def test_save_token_keyring_failure(session):
     with patch("monarch_mcp.secure_session.keyring") as mock_kr:
         mock_kr.set_password.side_effect = RuntimeError("keyring locked")
-        with pytest.raises(RuntimeError, match="keyring locked"):
-            session.save_token("tok-123")
+        session.save_token("tok-123")
+    assert session._fallback_token == "tok-123"
 
 
 # ===================================================================
@@ -69,6 +69,14 @@ def test_load_token_exception(session):
         result = session.load_token()
 
     assert result is None
+
+
+def test_load_token_exception_with_fallback(session):
+    session._fallback_token = "tok-fallback"
+    with patch("monarch_mcp.secure_session.keyring") as mock_kr:
+        mock_kr.get_password.side_effect = RuntimeError("backend crash")
+        result = session.load_token()
+    assert result == "tok-fallback"
 
 
 # ===================================================================
@@ -211,3 +219,30 @@ def test_cleanup_handles_exception(session, tmp_path, monkeypatch):
 
     # File still exists because removal failed
     assert target.exists()
+
+
+def test_encrypted_fallback_roundtrip(session, tmp_path, monkeypatch):
+    store_path = tmp_path / "token.enc"
+    monkeypatch.setenv("MONARCH_TOKEN_ENCRYPTION_SECRET", "test-secret")
+    monkeypatch.setenv("MONARCH_TOKEN_STORE_PATH", str(store_path))
+
+    with patch("monarch_mcp.secure_session.keyring") as mock_kr:
+        mock_kr.set_password.side_effect = RuntimeError("no keyring backend")
+        mock_kr.get_password.side_effect = RuntimeError("no keyring backend")
+        session.save_token("tok-enc")
+        loaded = session.load_token()
+
+    assert loaded == "tok-enc"
+    assert store_path.exists()
+    assert session.token_source() == "file"
+
+
+def test_encrypted_store_status(session, tmp_path, monkeypatch):
+    store_path = tmp_path / "token.enc"
+    monkeypatch.setenv("MONARCH_TOKEN_ENCRYPTION_SECRET", "test-secret")
+    monkeypatch.setenv("MONARCH_TOKEN_STORE_PATH", str(store_path))
+
+    status = session.encrypted_file_store_status()
+    assert status["enabled"] is True
+    assert status["exists"] is False
+    assert status["path"] == str(store_path)
