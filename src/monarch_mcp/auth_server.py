@@ -31,6 +31,13 @@ _AUTH_TIMEOUT = 600  # 10 minutes
 # Guard: prevent multiple auth servers from running simultaneously
 _auth_lock = threading.Lock()
 _auth_guard: dict[str, bool] = {"active": False}
+_auth_runtime: dict[str, object | None] = {
+    "active": False,
+    "url": None,
+    "bind_host": None,
+    "port": None,
+    "started_at": None,
+}
 
 # ── HTML served to the browser ──────────────────────────────────────────
 
@@ -164,10 +171,10 @@ document.getElementById('code').addEventListener('keydown',e=>{if(e.key==='Enter
 
 # ── Helpers ─────────────────────────────────────────────────────────────
 
-def _find_free_port() -> int:
-    """Find an available TCP port on localhost."""
+def _find_free_port(bind_host: str = "127.0.0.1") -> int:
+    """Find an available TCP port on the requested interface."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind((bind_host, 0))
         return s.getsockname()[1]
 
 
@@ -357,7 +364,10 @@ def _validate_token(token: str) -> bool | None:
         return None
 
 
-def trigger_auth_flow() -> None:
+def trigger_auth_flow(
+    open_browser: bool = True,
+    ignore_env_credentials: bool = False,
+) -> str | None:
     """Check for existing credentials; if absent, open a browser login page.
 
     This is non-blocking: a daemon thread runs the temporary HTTP server
@@ -366,10 +376,15 @@ def trigger_auth_flow() -> None:
 
     Safe to call multiple times — only one auth server will run at a time.
     """
+    bind_host = os.getenv("MONARCH_AUTH_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    configured_port = os.getenv("MONARCH_AUTH_PORT", "").strip()
+    public_url = os.getenv("MONARCH_AUTH_PUBLIC_URL", "").strip()
+
     with _auth_lock:
         if _auth_guard["active"]:
             logger.info("Auth server already running — skipping")
-            return
+            active_url = _auth_runtime.get("url")
+            return str(active_url) if active_url else None
 
         # Check keyring token — validate it's still usable
         token = secure_session.load_token()
@@ -387,14 +402,31 @@ def trigger_auth_flow() -> None:
             secure_session.delete_token()
 
         # Environment-variable credentials present (handled at tool-call time)
-        if os.getenv("MONARCH_EMAIL") and os.getenv("MONARCH_PASSWORD"):
+        if (
+            not ignore_env_credentials
+            and os.getenv("MONARCH_EMAIL")
+            and os.getenv("MONARCH_PASSWORD")
+        ):
             logger.info("Environment credentials found — skipping browser auth")
             return
 
         _auth_guard["active"] = True
 
     # Spin up the auth server (outside the lock — no need to hold it)
-    port = _find_free_port()
+    if configured_port:
+        try:
+            port = int(configured_port)
+            if not (1 <= port <= 65535):
+                raise ValueError("port out of range")
+        except ValueError:
+            logger.warning(
+                "Invalid MONARCH_AUTH_PORT=%r; falling back to an ephemeral port",
+                configured_port,
+            )
+            port = _find_free_port(bind_host)
+    else:
+        port = _find_free_port(bind_host)
+
     state = _AuthState()
 
     # Create a handler class that carries our state
@@ -404,12 +436,12 @@ def trigger_auth_flow() -> None:
         {"auth_state": state},
     )
 
-    server = HTTPServer(("127.0.0.1", port), handler_class)
+    server = HTTPServer((bind_host, port), handler_class)
     server.timeout = 1  # unblock handle_request() every second to check state
 
     def _serve():
         start = time.time()
-        logger.info("Auth server listening on http://127.0.0.1:%d", port)
+        logger.info("Auth server listening on http://%s:%d", bind_host, port)
         try:
             while not state.completed:
                 server.handle_request()
@@ -425,17 +457,41 @@ def trigger_auth_flow() -> None:
         finally:
             with _auth_lock:
                 _auth_guard["active"] = False
+                _auth_runtime["active"] = False
 
     thread = threading.Thread(target=_serve, daemon=True, name="monarch-auth-server")
     thread.start()
 
-    url = f"http://127.0.0.1:{port}"
-    logger.info("Opening browser for Monarch Money login: %s", url)
-    try:
-        webbrowser.open(url)
-    except Exception:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "Could not open browser automatically. "
-            "Please visit %s to authenticate.",
-            url,
-        )
+    local_url = f"http://{bind_host}:{port}"
+    display_url = public_url or local_url
+    with _auth_lock:
+        _auth_runtime["active"] = True
+        _auth_runtime["url"] = display_url
+        _auth_runtime["bind_host"] = bind_host
+        _auth_runtime["port"] = port
+        _auth_runtime["started_at"] = time.time()
+    logger.info("Monarch auth URL: %s", display_url)
+
+    if open_browser:
+        try:
+            webbrowser.open(display_url)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.warning(
+                "Could not open browser automatically. "
+                "Please visit %s to authenticate.",
+                display_url,
+            )
+
+    return display_url
+
+
+def get_auth_flow_status() -> dict[str, object | None]:
+    """Return runtime status for the browser authentication flow."""
+    with _auth_lock:
+        return {
+            "active": bool(_auth_runtime.get("active")),
+            "url": _auth_runtime.get("url"),
+            "bind_host": _auth_runtime.get("bind_host"),
+            "port": _auth_runtime.get("port"),
+            "started_at": _auth_runtime.get("started_at"),
+        }
