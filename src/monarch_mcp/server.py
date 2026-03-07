@@ -19,8 +19,16 @@ from gql.transport.exceptions import TransportServerError, TransportQueryError, 
 from monarchmoney import MonarchMoney, LoginFailedException, RequireMFAException
 
 from monarch_mcp.secure_session import secure_session, is_auth_error
-from monarch_mcp.auth_server import trigger_auth_flow, _run_sync, get_auth_flow_status
+from monarch_mcp.auth_server import (
+    trigger_auth_flow,
+    _run_sync,
+    get_auth_flow_status,
+    create_pending_mfa_session,
+    get_pending_mfa_session,
+    submit_pending_mfa_code,
+)
 from monarch_mcp.google_oauth import authenticate_with_google_oauth
+from monarch_mcp.mfa_email import fetch_latest_monarch_mfa_code_from_gmail
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -153,15 +161,24 @@ async def get_monarch_client() -> MonarchMoney:
             return client
         except RequireMFAException as exc:
             logger.warning("MFA required for environment credential login")
+            pending_mfa = create_pending_mfa_session(
+                email=email,
+                password=password,
+                source="env_credentials",
+            )
             auth_url = trigger_auth_flow(open_browser=False, ignore_env_credentials=True)
             if auth_url:
                 raise RuntimeError(
                     "Multi-Factor Auth required. Complete login at "
-                    f"{auth_url} and then retry your request."
+                    f"{auth_url} and then retry your request. "
+                    "If needed, auto-submit via submit_mfa_code_from_gmail with "
+                    f"auth_session_id={pending_mfa['auth_session_id']}."
                 ) from exc
             raise RuntimeError(
                 "Multi-Factor Auth required. Run setup_authentication and complete "
-                "browser login, then retry your request."
+                "browser login, then retry your request. If needed, auto-submit via "
+                "submit_mfa_code_from_gmail with auth_session_id="
+                f"{pending_mfa['auth_session_id']}."
             ) from exc
         except Exception as e:
             logger.error("Failed to login to Monarch Money: %s", e)
@@ -259,6 +276,7 @@ def get_auth_state() -> str:
             "authenticated": bool(token),
             "token_source": secure_session.token_source(),
             "auth_flow": auth_status,
+            "pending_mfa": get_pending_mfa_session(),
             "encrypted_fallback_store": secure_session.encrypted_file_store_status(),
             "has_env_credentials": bool(
                 os.getenv("MONARCH_EMAIL") and os.getenv("MONARCH_PASSWORD")
@@ -296,6 +314,18 @@ def check_auth_status() -> str:
         if email:
             status += f"Environment email: {email}\n"
 
+        pending_mfa = get_pending_mfa_session()
+        if pending_mfa:
+            status += (
+                "Pending MFA session detected:\n"
+                f"  auth_session_id: {pending_mfa['auth_session_id']}\n"
+                f"  expires_at_utc: {pending_mfa['expires_at_iso']}\n"
+            )
+            status += (
+                "Run submit_mfa_code_from_gmail(auth_session_id=...) "
+                "to auto-submit the latest code from Gmail.\n"
+            )
+
         status += (
             "\nTry get_accounts to test connection or run login_setup.py if needed."
         )
@@ -320,6 +350,21 @@ def debug_session_loading() -> str:
             f"Keyring access failed:\nError: {e}\n"
             f"Type: {type(e)}\nTraceback:\n{error_details}"
         )
+
+
+@mcp.tool()
+def submit_mfa_code_from_gmail(auth_session_id: str, lookback_minutes: int = 10) -> str:
+    """Fetch latest Monarch MFA code from Gmail and submit it for a pending session."""
+    try:
+        code = fetch_latest_monarch_mfa_code_from_gmail(lookback_minutes=lookback_minutes)
+        submit_pending_mfa_code(auth_session_id=auth_session_id, code=code)
+        return (
+            "MFA code retrieved from Gmail and submitted successfully. "
+            "Authentication should now be complete."
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.error("Failed to submit MFA code from Gmail: %s", exc)
+        return f"Failed to submit MFA code from Gmail: {exc}"
 
 
 @mcp.tool()

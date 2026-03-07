@@ -12,10 +12,12 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+import secrets
 import socket
 import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 from gql.transport.exceptions import TransportServerError
@@ -38,6 +40,18 @@ _auth_runtime: dict[str, object | None] = {
     "port": None,
     "started_at": None,
 }
+_mfa_lock = threading.Lock()
+_pending_mfa: dict[str, object | None] = {
+    "auth_session_id": None,
+    "email": None,
+    "password": None,
+    "source": None,
+    "created_at": None,
+    "expires_at": None,
+    "attempts": 0,
+}
+_MFA_SESSION_TTL_SECONDS = 600
+_MAX_MFA_ATTEMPTS = 5
 
 # ── HTML served to the browser ──────────────────────────────────────────
 
@@ -258,7 +272,13 @@ class _AuthHandler(BaseHTTPRequestHandler):
             self.auth_state.email = email
             self.auth_state.password = password
             self.auth_state.awaiting_mfa = True
-            self._send_json({"mfa_required": True})
+            session_state = create_pending_mfa_session(email, password, source="browser")
+            self._send_json(
+                {
+                    "mfa_required": True,
+                    "auth_session_id": session_state["auth_session_id"],
+                }
+            )
 
         except LoginFailedException:
             logger.error("Login failed for %s: invalid credentials", email)
@@ -298,12 +318,14 @@ class _AuthHandler(BaseHTTPRequestHandler):
             )
 
             secure_session.save_authenticated_session(mm)
+            clear_pending_mfa_session()
             self.auth_state.completed = True
             logger.info("Browser authentication successful (with MFA)")
             self._send_json({"success": True})
 
         except LoginFailedException:
             logger.error("MFA verification failed: invalid code")
+            increment_pending_mfa_attempt()
             self._send_json({"error": "Invalid authentication code. Please try again."})
 
         except TransportServerError as exc:
@@ -495,3 +517,128 @@ def get_auth_flow_status() -> dict[str, object | None]:
             "port": _auth_runtime.get("port"),
             "started_at": _auth_runtime.get("started_at"),
         }
+
+
+def create_pending_mfa_session(email: str, password: str, source: str) -> dict[str, object]:
+    """Store pending MFA credentials and return session metadata."""
+    now = time.time()
+    state = {
+        "auth_session_id": secrets.token_urlsafe(24),
+        "email": email,
+        "password": password,
+        "source": source,
+        "created_at": now,
+        "expires_at": now + _MFA_SESSION_TTL_SECONDS,
+        "attempts": 0,
+    }
+    with _mfa_lock:
+        _pending_mfa.update(state)
+    return {
+        "auth_session_id": str(state["auth_session_id"]),
+        "source": source,
+        "created_at": now,
+        "expires_at": float(state["expires_at"]),
+        "expires_at_iso": datetime.fromtimestamp(
+            float(state["expires_at"]),
+            tz=timezone.utc,
+        ).isoformat(),
+    }
+
+
+def clear_pending_mfa_session() -> None:
+    """Clear any pending MFA session state."""
+    with _mfa_lock:
+        _pending_mfa.update(
+            {
+                "auth_session_id": None,
+                "email": None,
+                "password": None,
+                "source": None,
+                "created_at": None,
+                "expires_at": None,
+                "attempts": 0,
+            }
+        )
+
+
+def _pending_mfa_snapshot() -> dict[str, object | None]:
+    with _mfa_lock:
+        return dict(_pending_mfa)
+
+
+def get_pending_mfa_session() -> dict[str, object] | None:
+    """Return public metadata for pending MFA state, if present and valid."""
+    state = _pending_mfa_snapshot()
+    auth_session_id = state.get("auth_session_id")
+    expires_at = state.get("expires_at")
+    if not auth_session_id or not isinstance(expires_at, (int, float)):
+        return None
+
+    now = time.time()
+    if now > float(expires_at):
+        clear_pending_mfa_session()
+        return None
+
+    created_at = state.get("created_at")
+    return {
+        "auth_session_id": str(auth_session_id),
+        "source": str(state.get("source") or "unknown"),
+        "created_at": created_at,
+        "expires_at": float(expires_at),
+        "expires_at_iso": datetime.fromtimestamp(
+            float(expires_at),
+            tz=timezone.utc,
+        ).isoformat(),
+        "attempts": int(state.get("attempts") or 0),
+        "max_attempts": _MAX_MFA_ATTEMPTS,
+    }
+
+
+def increment_pending_mfa_attempt() -> None:
+    """Increment failed MFA attempt counter and clear session on max attempts."""
+    with _mfa_lock:
+        current = int(_pending_mfa.get("attempts") or 0) + 1
+        _pending_mfa["attempts"] = current
+        if current >= _MAX_MFA_ATTEMPTS:
+            _pending_mfa.update(
+                {
+                    "auth_session_id": None,
+                    "email": None,
+                    "password": None,
+                    "source": None,
+                    "created_at": None,
+                    "expires_at": None,
+                    "attempts": 0,
+                }
+            )
+
+
+def submit_pending_mfa_code(auth_session_id: str, code: str) -> dict[str, object]:
+    """Submit MFA code for a pending auth session and persist token on success."""
+    normalized_code = code.strip()
+    if not normalized_code:
+        raise RuntimeError("Authentication code is required.")
+
+    state = _pending_mfa_snapshot()
+    expected_session_id = state.get("auth_session_id")
+    email = state.get("email")
+    password = state.get("password")
+    expires_at = state.get("expires_at")
+
+    if not expected_session_id or not email or not password:
+        raise RuntimeError("No pending MFA session. Start authentication again.")
+    if auth_session_id != expected_session_id:
+        raise RuntimeError("Invalid auth_session_id. Start authentication again.")
+    if not isinstance(expires_at, (int, float)) or time.time() > float(expires_at):
+        clear_pending_mfa_session()
+        raise RuntimeError("MFA session expired. Start authentication again.")
+
+    try:
+        mm = MonarchMoney()
+        _run_sync(mm.multi_factor_authenticate(str(email), str(password), normalized_code))
+        secure_session.save_authenticated_session(mm)
+        clear_pending_mfa_session()
+        return {"success": True}
+    except LoginFailedException as exc:
+        increment_pending_mfa_attempt()
+        raise RuntimeError("Invalid authentication code. Please try again.") from exc

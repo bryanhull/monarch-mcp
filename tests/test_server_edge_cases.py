@@ -75,14 +75,23 @@ def test_get_client_env_requires_mfa(monkeypatch):
         patch("monarch_mcp.server.secure_session") as mock_ss,
         patch("monarch_mcp.server.MonarchMoney", return_value=mock_client),
         patch(
+            "monarch_mcp.server.create_pending_mfa_session",
+            return_value={"auth_session_id": "session-abc"},
+        ) as mock_pending,
+        patch(
             "monarch_mcp.server.trigger_auth_flow",
             return_value="https://auth.example.com",
         ) as mock_auth,
-        pytest.raises(RuntimeError, match="Multi-Factor Auth required"),
+        pytest.raises(RuntimeError, match="session-abc"),
     ):
         mock_ss.get_authenticated_client.return_value = None
         run_async(get_monarch_client())
 
+    mock_pending.assert_called_once_with(
+        email="user@test.com",
+        password="secret123",
+        source="env_credentials",
+    )
     mock_auth.assert_called_once_with(open_browser=False, ignore_env_credentials=True)
 
 

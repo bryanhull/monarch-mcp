@@ -25,6 +25,7 @@ import pytest
 from fastmcp import Client
 
 from monarch_mcp.server import mcp
+from monarch_mcp.auth_server import clear_pending_mfa_session
 
 WRITE_TOOL_NAMES = frozenset({
     "create_transaction", "update_transaction", "delete_transaction",
@@ -54,8 +55,12 @@ def _isolate(mock_monarch_client, monkeypatch):  # pylint: disable=redefined-out
     """Autouse: every test gets mock client, no browser auth, no env leaks."""
     monkeypatch.delenv("MONARCH_EMAIL", raising=False)
     monkeypatch.delenv("MONARCH_PASSWORD", raising=False)
+    monkeypatch.delenv("MONARCH_GMAIL_EMAIL", raising=False)
+    monkeypatch.delenv("MONARCH_GMAIL_APP_PASSWORD", raising=False)
+    clear_pending_mfa_session()
     with patch("monarch_mcp.server.trigger_auth_flow"):
         yield
+    clear_pending_mfa_session()
 
 
 @pytest.fixture

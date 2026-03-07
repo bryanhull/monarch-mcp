@@ -88,3 +88,36 @@ async def test_clear_authentication(mcp_client):
         result = (await mcp_client.call_tool("clear_authentication")).content[0].text
     mock_delete.assert_called_once()
     assert "cleared" in result.lower()
+
+
+async def test_submit_mfa_code_from_gmail_success(mcp_client):
+    with patch(
+        "monarch_mcp.server.fetch_latest_monarch_mfa_code_from_gmail",
+        return_value="123456",
+    ), patch(
+        "monarch_mcp.server.submit_pending_mfa_code",
+        return_value={"success": True},
+    ) as mock_submit:
+        result = (
+            await mcp_client.call_tool(
+                "submit_mfa_code_from_gmail",
+                {"auth_session_id": "session-123"},
+            )
+        ).content[0].text
+    mock_submit.assert_called_once_with(auth_session_id="session-123", code="123456")
+    assert "submitted successfully" in result
+
+
+async def test_submit_mfa_code_from_gmail_failure(mcp_client):
+    with patch(
+        "monarch_mcp.server.fetch_latest_monarch_mfa_code_from_gmail",
+        side_effect=RuntimeError("No unread Monarch MFA emails found."),
+    ):
+        result = (
+            await mcp_client.call_tool(
+                "submit_mfa_code_from_gmail",
+                {"auth_session_id": "session-123"},
+            )
+        ).content[0].text
+    assert "Failed to submit MFA code from Gmail" in result
+    assert "No unread Monarch MFA emails found." in result
